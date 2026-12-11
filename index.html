@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light dark">
+  <title>Kerbeors Share</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="currentColor" d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3Zm0 2.2 6 2.2V11c0 4-2.6 7.8-6 9-3.4-1.2-6-5-6-9V6.4l6-2.2Zm-1 4.8v3H8l4 4 4-4h-3V9h-2Z"/></svg>
+      <span>Kerbeors Share</span>
+    </div>
+    <span class="tag">Peer-to-peer · end-to-end encrypted · nothing uploaded</span>
+  </header>
+
+  <main>
+    <!-- Can I share? -->
+    <section id="status" class="card status s-checking" aria-live="polite">
+      <div class="verdict">
+        <div class="badge" id="vBadge">…</div>
+        <div>
+          <div class="vq" id="vQuestion">Can I share from here?</div>
+          <div class="vtitle" id="vTitle">Checking…</div>
+          <div class="vsub" id="vSub">Testing your browser and network.</div>
+        </div>
+      </div>
+      <details id="checksBox">
+        <summary>Show what was checked</summary>
+        <ul id="checks" class="checks"></ul>
+        <button id="recheck" class="btn ghost small" type="button">Run checks again</button>
+      </details>
+    </section>
+
+    <!-- SEND -->
+    <section id="send" hidden>
+      <label id="drop" class="card drop" for="fileInput">
+        <input type="file" id="fileInput" multiple>
+        <svg viewBox="0 0 24 24" width="40" height="40" aria-hidden="true"><path fill="currentColor" d="M11 16V7.8l-3.6 3.6L6 10l6-6 6 6-1.4 1.4L13 7.8V16h-2Zm-6 4v-5h2v3h10v-3h2v5H5Z"/></svg>
+        <div class="drop-title">Drop files here, or tap to choose</div>
+        <div class="drop-sub">Any size. Files stay on this device until the other person downloads them.</div>
+      </label>
+
+      <div id="sendList" class="card" hidden>
+        <div class="row-between"><h2>Files to send</h2><span id="sendTotal" class="muted"></span></div>
+        <ul id="sendFiles" class="files"></ul>
+      </div>
+
+      <div id="shareBox" class="card" hidden>
+        <h2>Send this link to the receiver</h2>
+        <div class="linkrow">
+          <input id="link" readonly aria-label="Share link">
+          <button id="copy" class="btn" type="button">Copy</button>
+          <button id="nativeShare" class="btn ghost" type="button" hidden>Share…</button>
+        </div>
+        <div class="sharegrid">
+          <div id="qr" class="qr" aria-label="QR code of the share link"></div>
+          <ul class="hints">
+            <li><b>Keep this page open</b> until the download finishes. Files come straight from this device.</li>
+            <li>The link contains the decryption key. <b>Anyone with the link can download</b>, so send it privately.</li>
+            <li>When someone connects, a <b>security code</b> shows on both screens. If the codes match, nobody is listening in.</li>
+          </ul>
+        </div>
+        <div id="waiting" class="muted">Waiting for the receiver to open the link…</div>
+      </div>
+
+      <div id="receivers"></div>
+    </section>
+
+    <!-- RECEIVE -->
+    <section id="recv" hidden>
+      <div class="card">
+        <div class="row-between">
+          <h2 id="recvTitle">Connecting to the sender…</h2>
+          <span id="connBadge" class="pill" hidden></span>
+        </div>
+        <div id="sasBox" class="sas" hidden>Security code <b id="sas"></b><span class="muted">It should match the code on the sender's screen.</span></div>
+        <ul id="recvFiles" class="files"></ul>
+        <div class="actions" id="recvActions" hidden>
+          <button id="dlAll" class="btn" type="button">Download all</button>
+          <span id="saveNote" class="muted"></span>
+        </div>
+      </div>
+    </section>
+
+    <details class="card adv">
+      <summary>Advanced: connection servers (for strict or corporate networks)</summary>
+      <p class="muted">The connection helper only introduces the two devices to each other. A <b>TURN relay</b> is used only if both networks block direct connections; it passes along data it cannot decrypt. On corporate networks, a TURN server on port 443 (<code>turns:…:443?transport=tcp</code>) works best. Cloudflare and Metered both have free tiers.</p>
+      <textarea id="cfg" spellcheck="false" rows="10"></textarea>
+      <div class="actions">
+        <button id="cfgSave" class="btn" type="button">Save &amp; reload</button>
+        <button id="cfgReset" class="btn ghost" type="button">Reset to defaults</button>
+        <span id="cfgMsg" class="muted"></span>
+      </div>
+    </details>
+  </main>
+
+  <footer class="foot">Files go directly between the two devices with AES-256 encryption. No account, no upload, no storage.</footer>
+
+  <script src="vendor/peerjs.min.js"></script>
+  <script src="vendor/qrcode.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
