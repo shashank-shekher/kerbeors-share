@@ -18,20 +18,15 @@ const ACK_EVERY = 32;
 const BUF_HIGH = 8 * 1024 * 1024;
 const BUF_LOW = 1 * 1024 * 1024;
 const READ_BLOCK = 16;              // chunks read from disk at a time (~1 MB)
+const SITE = window.KFS_CONFIG || {};
 const DEFAULT_CFG = {
+  // STUN only finds this device's public address; it never carries data.
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
-    {
-      urls: [
-        'turn:eu-0.turn.peerjs.com:3478',
-        'turn:us-0.turn.peerjs.com:3478',
-        'turn:eu-0.turn.peerjs.com:3478?transport=tcp',
-      ],
-      username: 'peerjs',
-      credential: 'peerjsp',
-    },
   ],
+  // Secure web relay (HTTPS/WebSocket on port 443) used automatically when direct P2P is blocked.
+  relayUrl: SITE.relayUrl || '',
   // null = free public PeerJS server. Or self-host: { "host": "...", "port": 443, "path": "/", "secure": true }
   peerServer: null,
 };
@@ -70,9 +65,15 @@ function randId(bytes = 12) { return b64uEnc(crypto.getRandomValues(new Uint8Arr
 function loadCfg() {
   try {
     const c = JSON.parse(localStorage.getItem('kfs.cfg') || 'null');
-    if (c && Array.isArray(c.iceServers)) return c;
+    if (c && Array.isArray(c.iceServers)) return Object.assign({}, DEFAULT_CFG, c, { relayUrl: c.relayUrl || DEFAULT_CFG.relayUrl });
   } catch (_) {}
   return DEFAULT_CFG;
+}
+const hasTurn = () => CFG.iceServers.some((x) => [].concat(x.urls).some((u) => /^turns?:/.test(u)));
+function relayWsUrl(q) {
+  const u = new URL(CFG.relayUrl.replace(/\/+$/, '') + '/ws');
+  for (const [k, v] of Object.entries(q)) u.searchParams.set(k, v);
+  return u.href;
 }
 const CFG = loadCfg();
 
@@ -167,6 +168,11 @@ async function toArrayBuffer(d) {
 // Short code that matches on both screens only if no one swapped the connection in the middle:
 // it hashes both ends' DTLS certificate fingerprints together with the secret key.
 async function securityCode(pc, keyRaw) {
+  if (!pc) { // web relay: no DTLS; the code confirms both sides hold the same key
+    const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array([...te.encode('kfs-web|'), ...keyRaw])));
+    const n = ((h[0] << 16) | (h[1] << 8) | h[2]) % 1000000;
+    return String(n).padStart(6, '0').replace(/(\d{3})(\d{3})/, '$1 $2');
+  }
   const fp = (s) => ((s || '').match(/a=fingerprint:\S+ (\S+)/) || [])[1] || '';
   const fps = [fp(pc.localDescription && pc.localDescription.sdp), fp(pc.remoteDescription && pc.remoteDescription.sdp)].sort().join('|');
   const a = te.encode(fps);
@@ -195,9 +201,59 @@ async function connType(pc) {
 const CONN_TEXT = {
   direct: ['Direct peer-to-peer', 'ok'],
   lan: ['Direct, same network', 'ok'],
-  relay: ['Through relay (still encrypted)', 'warn'],
+  relay: ['Through TURN relay (still encrypted)', 'ok'],
+  web: ['Through secure web relay (HTTPS)', 'ok'],
   unknown: ['Connected', 'ok'],
 };
+
+// ---------- Pipe: one interface over a WebRTC data channel or a relay WebSocket ----------
+class Pipe {
+  constructor(kind) { this.kind = kind; this.h = {}; this.pc = null; }
+  on(ev, fn) { this.h[ev] = fn; return this; }
+  emit(ev, a) { if (this.h[ev]) this.h[ev](a); }
+}
+function pipeFromPeer(conn) {
+  const p = new Pipe('p2p');
+  p.conn = conn;
+  p.send = (b) => conn.dataChannel.send(b);
+  Object.defineProperty(p, 'open', { get: () => !!(conn.dataChannel && conn.dataChannel.readyState === 'open') });
+  Object.defineProperty(p, 'buffered', { get: () => (conn.dataChannel ? conn.dataChannel.bufferedAmount : 0) });
+  p.close = () => { try { conn.close(); } catch (_) {} };
+  conn.on('open', () => {
+    const dc = conn.dataChannel;
+    dc.bufferedAmountLowThreshold = BUF_LOW;
+    dc.addEventListener('bufferedamountlow', () => p.emit('low'));
+    p.pc = conn.peerConnection;
+    p.emit('open');
+  });
+  conn.on('data', (d) => p.emit('data', d));
+  conn.on('close', () => p.emit('close'));
+  conn.on('error', (e) => console.warn('p2p', e));
+  return p;
+}
+function pipeFromWs(url) {
+  const p = new Pipe('ws');
+  const ws = new WebSocket(url);
+  ws.binaryType = 'arraybuffer';
+  p.ws = ws; p.ready = false;
+  p.send = (b) => ws.send(b);
+  Object.defineProperty(p, 'open', { get: () => ws.readyState === 1 && p.ready });
+  Object.defineProperty(p, 'buffered', { get: () => ws.bufferedAmount });
+  p.close = () => { try { ws.close(); } catch (_) {} };
+  const ping = setInterval(() => { if (ws.readyState === 1) ws.send('ping'); }, 25000);
+  ws.onmessage = (e) => {
+    if (typeof e.data === 'string') {
+      let m; try { m = JSON.parse(e.data); } catch (_) { return; }
+      if (m.ev === 'ready' && !p.ready) { p.ready = true; p.emit('open'); }
+      else if (m.ev === 'nosender') p.emit('nosender');
+      return;
+    }
+    p.emit('data', e.data);
+  };
+  ws.onerror = () => p.emit('error');
+  ws.onclose = () => { clearInterval(ping); p.emit('close'); };
+  return p;
+}
 
 // ---------- keep screen awake ----------
 let wakeLock = null, wantAwake = false;
@@ -218,44 +274,56 @@ document.addEventListener('visibilitychange', () => {
 // Readiness: "Can I share from here?"
 // =====================================================================
 const CHECKS = new Map(); // id -> {status, label, detail, required}
-const ORDER = ['browser', 'secure', 'signal', 'direct', 'relay', 'storage', 'files', 'link'];
+const ORDER = ['secure', 'browser', 'signal', 'direct', 'web', 'turn', 'storage', 'files'];
 let LINK = null; // {status:'pending'|'ok'|'fail', kind, reason}
 
 let SIGNAL = null; // remembered across re-checks
-function setCheck(id, status, label, detail, required = true) {
+function setCheck(id, status, label, detail, required = true, kind = '') {
   if (id === 'signal' && status !== 'pending') SIGNAL = { status, detail };
-  CHECKS.set(id, { status, label, detail, required });
+  CHECKS.set(id, { status, label, detail, required, kind });
   renderStatus();
 }
 
 function computeVerdict() {
-  const get = (id) => CHECKS.get(id);
-  const fails = [...CHECKS.values()].filter((c) => c.status === 'fail' && c.required);
-  if (fails.length) return { s: 'no', title: 'No, sharing won\'t work here', sub: fails[0].detail };
+  const st = (id) => (CHECKS.get(id) || {}).status;
+  const sec = CHECKS.get('secure');
+  if (sec && sec.status === 'fail') return { s: 'no', title: 'No, sharing won\'t work here', sub: sec.detail };
   if (LINK && LINK.status === 'fail') return { s: 'no', title: 'No, couldn\'t connect', sub: LINK.reason };
 
-  const files = get('files');
+  const files = CHECKS.get('files');
+  const tooBig = files && files.status === 'warn';
+  const partFiles = { s: 'partial', title: 'Partly, some files are too big', sub: files && files.detail };
   if (LINK && LINK.status === 'ok') {
+    if (tooBig) return partFiles;
     const [txt] = CONN_TEXT[LINK.kind] || CONN_TEXT.unknown;
-    if (files && files.status === 'warn') return { s: 'partial', title: 'Partly, some files are too big', sub: files.detail };
-    return { s: 'yes', title: 'Yes, connected', sub: `${txt}. ${ROLE === 'recv' ? 'You can download now.' : 'The receiver can download now.'}` };
+    return { s: 'yes', title: 'Yes, connected', sub: `${txt}, end-to-end encrypted. ${ROLE === 'recv' ? 'You can download now.' : 'The receiver can download now.'}` };
   }
 
-  const pending = ORDER.some((id) => get(id) && get(id).status === 'pending');
-  const d = get('direct'), r = get('relay');
-  if (pending && !(d && d.status === 'ok')) {
-    if (LINK && LINK.status === 'pending') return { s: 'checking', title: 'Connecting…', sub: LINK.reason || 'Reaching the other device.' };
-    return { s: 'checking', title: 'Checking…', sub: 'Testing your browser and network.' };
+  const p2pBase = st('browser') === 'ok' && st('signal') === 'ok';
+  const web = st('web') === 'ok';
+  const direct = p2pBase && st('direct') === 'ok';
+  const turn = p2pBase && st('turn') === 'ok';
+  const anyRoute = web || direct || turn;
+  const anyPending = ['browser', 'signal', 'direct', 'web', 'turn'].some((id) => st(id) === 'pending');
+
+  if (LINK && LINK.status === 'pending') {
+    if (anyRoute) return { s: 'yes', title: 'Yes, connecting now…', sub: LINK.reason || 'Reaching the other device.' };
+    return { s: 'checking', title: 'Connecting…', sub: LINK.reason || 'Reaching the other device.' };
   }
-  const direct = d && d.status === 'ok', relay = r && r.status === 'ok';
-  if (!direct && !relay) {
-    return { s: 'partial', title: 'Only on the same network', sub: 'This network blocks internet peer-to-peer and relays. Sharing works only with devices on the same Wi-Fi or LAN, unless you add a TURN relay on port 443 (Advanced).' };
+  if (anyRoute) {
+    if (tooBig) return partFiles;
+    if (web && direct) return { s: 'yes', title: 'Yes, sharing will work', sub: 'Direct peer-to-peer where possible. If the other network is strict, it switches to the secure web relay automatically.' };
+    if (web) return { s: 'yes', title: 'Yes, through the secure web relay', sub: 'This network blocks direct peer-to-peer, so files go through the HTTPS relay automatically. Still end-to-end encrypted.' };
+    if (turn) return { s: 'yes', title: 'Yes, sharing will work', sub: 'Direct peer-to-peer, with a TURN relay as backup.' };
+    if (anyPending) return { s: 'yes', title: 'Yes, sharing should work', sub: 'Direct peer-to-peer works from here. Still checking the backup route…' };
+    return { s: 'partial', title: 'Yes, if the other network allows it', sub: 'Direct peer-to-peer works from here, but no relay is set up, so it fails if the other side is on a strict network.' };
   }
-  if (files && files.status === 'warn') return { s: 'partial', title: 'Partly, some files are too big', sub: files.detail };
-  if (LINK && LINK.status === 'pending') return { s: direct || relay ? 'yes' : 'checking', title: 'Yes, connecting now…', sub: LINK.reason || 'Your network is fine. Reaching the other device.' };
-  return direct
-    ? { s: 'yes', title: 'Yes, sharing will work', sub: 'This browser and network support direct, encrypted peer-to-peer transfer.' + (relay ? ' A relay is ready as a backup.' : '') }
-    : { s: 'yes', title: 'Yes, through a relay', sub: 'Direct connections are blocked here, so data goes through a relay. It stays end-to-end encrypted but may be slower.' };
+  if (anyPending) return { s: 'checking', title: 'Checking…', sub: 'Testing your browser and network.' };
+  const d = CHECKS.get('direct');
+  if (p2pBase && d && d.kind === 'symmetric') return { s: 'partial', title: 'Unlikely, this network blocks direct connections', sub: 'It only works if the other device is on an open network. Setting up the secure web relay (see README) makes it always work.' };
+  if (p2pBase && d && d.kind === 'lan') return { s: 'partial', title: 'Only on the same network', sub: 'This network blocks internet peer-to-peer. It works only with devices on the same Wi-Fi or LAN, unless the secure web relay is set up.' };
+  const why = ['browser', 'signal', 'web', 'direct'].map((id) => CHECKS.get(id)).find((c) => c && c.status === 'fail');
+  return { s: 'no', title: 'No, sharing won\'t work here', sub: why ? why.detail : 'No working route from this network.' };
 }
 
 function renderStatus() {
@@ -275,24 +343,37 @@ function renderStatus() {
 
 function probeNetwork() {
   return new Promise(async (resolve) => {
-    const found = { host: false, srflx: false, relay: false, relayProtos: new Set() };
+    const found = { host: false, srflx: [], relay: false, relayProtos: new Set() };
     let pc;
-    try {
-      pc = new RTCPeerConnection({ iceServers: CFG.iceServers });
-    } catch (e) { resolve(found); return; }
+    try { pc = new RTCPeerConnection({ iceServers: CFG.iceServers }); } catch (e) { resolve(found); return; }
     pc.createDataChannel('probe');
     const finish = () => { try { pc.close(); } catch (_) {} resolve(found); };
-    const timer = setTimeout(finish, 10000);
+    const timer = setTimeout(finish, 9000);
     pc.onicecandidate = (e) => {
       if (!e.candidate) { clearTimeout(timer); finish(); return; }
       const c = e.candidate;
+      const parts = (c.candidate || '').split(' ');
       const type = c.type || ((c.candidate || '').match(/ typ (\w+)/) || [])[1];
-      if (type === 'host' || type === 'srflx' || type === 'relay') found[type] = true;
-      if (type === 'relay') found.relayProtos.add(c.relayProtocol || (c.url || '').split(':')[0] || 'udp');
-      if (type === 'srflx') setCheck('direct', 'ok', 'Direct peer-to-peer over the internet', 'Possible. Your network lets this browser make direct connections.', false);
-      if (type === 'relay') setCheck('relay', 'ok', 'Relay fallback (TURN)', 'Reachable. If the other side\'s network is strict, data can go through the relay, still encrypted.', false);
+      const proto = (c.protocol || parts[2] || '').toLowerCase();
+      if (type === 'host') found.host = true;
+      if (type === 'srflx' && proto === 'udp') found.srflx.push({ ip: c.address || parts[4], port: c.port || +parts[5] });
+      if (type === 'relay') { found.relay = true; found.relayProtos.add(c.relayProtocol || 'udp'); }
     };
     try { await pc.setLocalDescription(await pc.createOffer()); } catch (_) { clearTimeout(timer); finish(); }
+  });
+}
+
+// The secure web relay: an encrypted WebSocket on port 443, allowed almost everywhere web browsing is.
+function probeWebRelay() {
+  return new Promise((resolve) => {
+    let ws, done = false;
+    const end = (ok) => { if (done) return; done = true; clearTimeout(t); try { ws.close(); } catch (_) {} resolve(ok); };
+    const t = setTimeout(() => end(false), 9000);
+    try { ws = new WebSocket(relayWsUrl({ room: 'kfs' + randId(12), role: 's' })); } catch (_) { end(false); return; }
+    ws.onopen = () => ws.send('ping');
+    ws.onmessage = (e) => { if (e.data === 'pong') end(true); };
+    ws.onerror = () => end(false);
+    ws.onclose = () => end(false);
   });
 }
 
@@ -300,33 +381,54 @@ async function runChecks() {
   CHECKS.clear();
   const hasRTC = typeof RTCPeerConnection === 'function';
   const hasCrypto = !!(window.crypto && crypto.subtle);
-  setCheck('browser', hasRTC ? 'ok' : 'fail', 'Browser supports peer-to-peer (WebRTC)',
-    hasRTC ? deviceLabel() + ' supports it.' : 'This browser has WebRTC turned off or unsupported. Use a current Chrome, Edge, Firefox or Safari. On a work laptop, IT may have disabled it.');
-  setCheck('secure', window.isSecureContext && hasCrypto ? 'ok' : 'fail', 'Secure page (HTTPS) and encryption',
+  const L = {
+    browser: 'Browser supports peer-to-peer (WebRTC)', secure: 'Secure page (HTTPS) and encryption',
+    signal: 'Connection helper reachable', direct: 'Direct peer-to-peer from this network',
+    web: 'Secure web relay (HTTPS, port 443)', turn: 'TURN relay', storage: 'Receiving large files on this device',
+  };
+  setCheck('secure', window.isSecureContext && hasCrypto ? 'ok' : 'fail', L.secure,
     window.isSecureContext && hasCrypto ? 'Encryption is available.' : 'Open this page over https:// (or localhost). Encryption is unavailable on plain http.');
-  if (!hasRTC) { renderStatus(); return; }
-
-  setCheck('direct', 'pending', 'Direct peer-to-peer over the internet', 'Testing…', false);
-  setCheck('relay', 'pending', 'Relay fallback (TURN)', 'Testing…', false);
-  if (SIGNAL) setCheck('signal', SIGNAL.status, 'Connection helper reachable', SIGNAL.detail);
-  else setCheck('signal', 'pending', 'Connection helper reachable', 'Connecting…');
+  setCheck('browser', hasRTC ? 'ok' : 'fail', L.browser,
+    hasRTC ? deviceLabel() + ' supports it.' : 'WebRTC is turned off or unsupported in this browser. On work laptops, IT sometimes disables it. The secure web relay can still be used.', false);
+  if (CFG.relayUrl) setCheck('web', 'pending', L.web, 'Testing…', false);
+  else setCheck('web', 'warn', L.web, 'Not set up on this site. Without it, strict networks (institutes, offices, mobile carriers) can\'t connect. See README → "Secure web relay".', false);
+  if (hasRTC) {
+    setCheck('direct', 'pending', L.direct, 'Testing…', false);
+    if (hasTurn()) setCheck('turn', 'pending', L.turn, 'Testing…', false);
+    if (SIGNAL) setCheck('signal', SIGNAL.status, L.signal, SIGNAL.detail, false);
+    else setCheck('signal', 'pending', L.signal, 'Connecting…', false);
+  }
 
   await swPromise;
   const m = saveMethod();
-  setCheck('storage', m === 'mem' ? 'warn' : 'ok', 'Receiving large files on this device', saveMethodText(m), false);
+  setCheck('storage', m === 'mem' ? 'warn' : 'ok', L.storage, saveMethodText(m), false);
   if (ROLE === 'recv' && R.files.length) evaluateFileFit();
 
-  const found = await probeNetwork();
-  if (!found.srflx) {
-    setCheck('direct', found.host ? 'warn' : 'fail', 'Direct peer-to-peer over the internet',
-      found.host ? 'Blocked by this network (common on corporate/guest Wi-Fi). Direct connections work only on the same local network.' : 'No network path found. WebRTC may be blocked by policy or a firewall.', false);
+  const webP = CFG.relayUrl ? probeWebRelay().then((ok) => setCheck('web', ok ? 'ok' : 'fail', L.web, ok
+    ? 'Reachable. If direct peer-to-peer is blocked, files go through it automatically, still end-to-end encrypted.'
+    : 'Blocked. A web filter or proxy on this network stops it.', false)) : null;
+
+  if (hasRTC) {
+    const found = await probeNetwork();
+    const byIp = {};
+    for (const c of found.srflx) (byIp[c.ip] = byIp[c.ip] || new Set()).add(c.port);
+    const symmetric = Object.values(byIp).some((ports) => ports.size > 1);
+    if (found.srflx.length && !symmetric) {
+      setCheck('direct', 'ok', L.direct, 'Possible. This network allows direct connections to the internet.', false, 'open');
+    } else if (symmetric) {
+      setCheck('direct', 'warn', L.direct, 'Restricted. This network changes its public port for every connection (symmetric NAT, common at institutes and offices). Direct connections only work if the other side is on an open network.', false, 'symmetric');
+    } else if (found.host) {
+      setCheck('direct', 'warn', L.direct, 'Blocked. Internet peer-to-peer traffic (UDP) is blocked here. Direct connections work only on the same local network.', false, 'lan');
+    } else {
+      setCheck('direct', 'fail', L.direct, 'No network path found. WebRTC may be blocked by policy or a firewall.', false, 'none');
+    }
+    if (hasTurn()) {
+      setCheck('turn', found.relay ? 'ok' : 'warn', L.turn, found.relay
+        ? 'Reachable via ' + [...found.relayProtos].join(', ').toUpperCase() + '.'
+        : 'Not reachable from this network, or the TURN server is down.', false);
+    }
   }
-  if (!found.relay) {
-    setCheck('relay', 'warn', 'Relay fallback (TURN)',
-      'Not reachable from this network. If the other network is also strict, the connection will fail. A TURN server on port 443 (Advanced) usually gets through corporate firewalls.', false);
-  } else {
-    setCheck('relay', 'ok', 'Relay fallback (TURN)', 'Reachable via ' + [...found.relayProtos].join(', ').toUpperCase() + '. Used only if a direct connection fails. Data stays encrypted.', false);
-  }
+  await webP;
 }
 $('recheck').addEventListener('click', () => runChecks());
 
@@ -339,16 +441,16 @@ let PEER = null;
 
 function makePeer(id, onOpen) {
   if (typeof Peer !== 'function') {
-    setCheck('signal', 'fail', 'Connection helper reachable', 'The app did not load completely. Reload the page.');
+    setCheck('signal', 'fail', 'Connection helper reachable', 'The app did not load completely. Reload the page.', false);
     return null;
   }
   const p = new Peer(id, peerOptions());
   const t = setTimeout(() => {
-    if (!p.open) setCheck('signal', 'fail', 'Connection helper reachable', 'Can\'t reach the connection helper (0.peerjs.com). A firewall or web filter may block it. Try another network, or self-host a PeerJS server (Advanced).');
+    if (!p.open) setCheck('signal', 'fail', 'Connection helper reachable', 'Can\'t reach the connection helper (0.peerjs.com). A web filter may block it. Direct peer-to-peer can\'t be set up, but the secure web relay can still work.', false);
   }, 12000);
   p.on('open', (pid) => {
     clearTimeout(t);
-    setCheck('signal', 'ok', 'Connection helper reachable', 'Connected. It only introduces the two devices and never sees your files.');
+    setCheck('signal', 'ok', 'Connection helper reachable', 'Connected. It only introduces the two devices and never sees your files.', false);
     onOpen && onOpen(pid);
   });
   p.on('disconnected', () => { if (!p.destroyed) setTimeout(() => { try { p.reconnect(); } catch (_) {} }, 1500); });
@@ -367,21 +469,22 @@ async function initSender() {
   S.keyRaw = new Uint8Array(await crypto.subtle.exportKey('raw', S.key));
   const tryOpen = () => {
     const id = 'kfs' + randId(12);
-    PEER = makePeer(id, (pid) => {
-      S.link = location.origin + location.pathname + '#' + pid + '.' + b64uEnc(S.keyRaw);
-      renderShare();
-    });
+    S.link = location.origin + location.pathname + '#' + id + '.' + b64uEnc(S.keyRaw);
+    renderShare();
+    startSenderRelay(id);
+    if (typeof RTCPeerConnection !== 'function') return;
+    PEER = makePeer(id);
     if (!PEER) return;
     PEER.on('error', (err) => {
       console.warn('peer error', err.type, err);
       if (err.type === 'unavailable-id') { PEER.destroy(); tryOpen(); }
       else if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
-        if (!PEER.open) setCheck('signal', 'fail', 'Connection helper reachable', 'Can\'t reach the connection helper. A firewall or web filter may block it.');
+        if (!PEER.open) setCheck('signal', 'fail', 'Connection helper reachable', 'Can\'t reach the connection helper. A web filter may block it.', false);
       } else if (err.type === 'browser-incompatible') {
-        setCheck('browser', 'fail', 'Browser supports peer-to-peer (WebRTC)', 'This browser cannot make peer-to-peer connections.');
+        setCheck('browser', 'fail', 'Browser supports peer-to-peer (WebRTC)', 'This browser cannot make peer-to-peer connections.', false);
       }
     });
-    PEER.on('connection', onIncoming);
+    PEER.on('connection', (conn) => onIncoming(pipeFromPeer(conn)));
   };
   tryOpen();
 
@@ -449,41 +552,58 @@ function renderShare() {
   $('waiting').hidden = S.receivers.size > 0;
 }
 
-function onIncoming(conn) {
-  const st = {
-    conn, no: S.nextNo++, verified: false, caps: null, f: -1, ackC: 0, token: null, wake: null,
-    sentBytes: 0, done: new Set(), kind: null, sas: '', status: 'Connecting…', t0: 0, rateBytes: 0, lastFile: -1,
+// Sender side of the secure web relay: a control socket that announces receivers who
+// couldn't connect directly; for each one we open a data socket that the relay pipes to them.
+function startSenderRelay(id) {
+  if (!CFG.relayUrl) return;
+  if (S.relayWs) { const old = S.relayWs; S.relayWs = null; try { old.close(); } catch (_) {} }
+  S.relayRoom = id;
+  let backoff = 1000;
+  const open = () => {
+    if (S.relayRoom !== id) return;
+    let ws;
+    try { ws = new WebSocket(relayWsUrl({ room: id, role: 's' })); } catch (_) { return; }
+    S.relayWs = ws;
+    ws.onopen = () => { backoff = 1000; };
+    ws.onmessage = (e) => {
+      if (typeof e.data !== 'string' || e.data === 'pong') return;
+      let m; try { m = JSON.parse(e.data); } catch (_) { return; }
+      if (m.ev === 'join' && /^[A-Za-z0-9]{6,40}$/.test(m.id)) onIncoming(pipeFromWs(relayWsUrl({ room: id, role: 'sd', id: m.id })));
+    };
+    ws.onclose = () => { if (S.relayWs === ws && S.relayRoom === id) setTimeout(open, (backoff = Math.min(backoff * 2, 15000))); };
   };
-  S.receivers.set(conn, st);
+  open();
+  if (!S.relayPing) S.relayPing = setInterval(() => { if (S.relayWs && S.relayWs.readyState === 1) S.relayWs.send('ping'); }, 25000);
+}
+
+function onIncoming(pipe) {
+  const st = {
+    pipe, no: S.nextNo++, verified: false, caps: null, f: -1, ackC: 0, token: null, wake: null,
+    done: new Set(), kind: null, sas: '', status: 'Connecting…', t0: 0, rateStart: 0,
+  };
+  S.receivers.set(pipe, st);
   let chain = Promise.resolve();
-  conn.on('open', () => {
-    const dc = conn.dataChannel;
-    dc.bufferedAmountLowThreshold = BUF_LOW;
-    dc.addEventListener('bufferedamountlow', () => notify(st));
-    st.status = 'Checking the key…';
-    renderReceivers();
-  });
-  conn.on('data', (d) => { chain = chain.then(() => senderHandle(st, d)).catch((e) => console.error(e)); });
-  conn.on('close', () => {
+  pipe.on('open', () => { st.status = 'Checking the key…'; renderReceivers(); });
+  pipe.on('low', () => notify(st));
+  pipe.on('data', (d) => { chain = chain.then(() => senderHandle(st, d)).catch((e) => console.error(e)); });
+  pipe.on('close', () => {
     if (st.token) st.token.cancel = true;
     notify(st);
+    if (!st.verified) { S.receivers.delete(pipe); renderReceivers(); return; } // never got past the key check
     st.status = st.done.size === S.files.length && S.files.length ? 'Finished and disconnected' : 'Disconnected (they may reconnect and resume)';
     st.closed = true;
     renderReceivers();
-    updateSenderLink();
   });
-  conn.on('error', (e) => console.warn('conn error', e));
   renderShare();
   renderReceivers();
 }
 
 function notify(st) { const w = st.wake; st.wake = null; if (w) w(); }
-function waitWake(st) { return new Promise((r) => { st.wake = r; setTimeout(r, 400); }); }
+function waitWake(st) { return new Promise((r) => { st.wake = r; setTimeout(r, st.pipe.kind === 'ws' ? 40 : 400); }); }
 
 async function sendCtrlTo(st, obj) {
-  const dc = st.conn.dataChannel;
-  if (!dc || dc.readyState !== 'open') return;
-  dc.send(await encCtrl(S.key, obj));
+  if (!st.pipe.open) return;
+  st.pipe.send(await encCtrl(S.key, obj));
 }
 function sendManifest(st) { return sendCtrlTo(st, manifest()); }
 
@@ -491,21 +611,24 @@ async function senderHandle(st, raw) {
   let fr;
   try { fr = await decFrame(S.key, await toArrayBuffer(raw)); }
   catch (e) {
-    if (!st.verified) { st.status = 'Rejected: wrong key'; renderReceivers(); st.conn.close(); }
+    if (!st.verified) { st.status = 'Rejected: wrong key'; renderReceivers(); st.pipe.close(); }
     return;
   }
   if (fr.type !== 'ctrl') return;
   const m = fr.msg;
   if (m.t === 'hello') {
+    // a receiver that reconnects replaces its old row
+    for (const [k, o] of S.receivers) if (o !== st && o.rid && o.rid === m.rid) { S.receivers.delete(k); st.no = o.no; st.done = o.done; }
+    st.rid = m.rid;
     st.verified = true;
     st.caps = m.caps || {};
     st.status = 'Connected, waiting for them to pick files';
     await sendManifest(st);
     renderSendFiles();
-    const pc = st.conn.peerConnection;
-    st.sas = await securityCode(pc, S.keyRaw);
+    st.sas = await securityCode(st.pipe.pc, S.keyRaw);
+    if (st.pipe.kind === 'ws') st.kind = 'web';
     renderReceivers();
-    setTimeout(async () => { st.kind = await connType(pc); renderReceivers(); updateSenderLink(); }, 800);
+    if (st.pipe.pc) setTimeout(async () => { st.kind = await connType(st.pipe.pc); renderReceivers(); }, 800);
     keepAwake(true);
   } else if (!st.verified) {
     return;
@@ -528,7 +651,7 @@ async function pump(st, f, from) {
   const file = S.files[f];
   if (!file) { await sendCtrlTo(st, { t: 'err', f, msg: 'File no longer available' }); return; }
   const total = nChunks(file.size);
-  const dc = st.conn.dataChannel;
+  const pipe = st.pipe;
   st.f = f; st.ackC = from; st.t0 = performance.now(); st.rateStart = from;
   st.status = `Sending ${f + 1} of ${S.files.length}: ${file.name}`;
   renderReceivers();
@@ -539,13 +662,13 @@ async function pump(st, f, from) {
       const blockEnd = Math.min(total, c + READ_BLOCK);
       const buf = await file.slice(blockStart * CHUNK, Math.min(file.size, blockEnd * CHUNK)).arrayBuffer();
       for (; c < blockEnd; c++) {
-        while (!tok.cancel && dc.readyState === 'open' && (c - st.ackC >= WINDOW || dc.bufferedAmount > BUF_HIGH)) await waitWake(st);
-        if (tok.cancel || dc.readyState !== 'open') return;
+        while (!tok.cancel && pipe.open && (c - st.ackC >= WINDOW || pipe.buffered > BUF_HIGH)) await waitWake(st);
+        if (tok.cancel || !pipe.open) return;
         const off = (c - blockStart) * CHUNK;
-        dc.send(await encChunk(S.key, f, c, buf.slice(off, off + CHUNK)));
+        pipe.send(await encChunk(S.key, f, c, buf.slice(off, off + CHUNK)));
       }
     }
-    if (!tok.cancel && dc.readyState === 'open') dc.send(await encCtrl(S.key, { t: 'eof', f }));
+    if (!tok.cancel && pipe.open) pipe.send(await encCtrl(S.key, { t: 'eof', f }));
   } catch (e) {
     console.error(e);
     await sendCtrlTo(st, { t: 'err', f, msg: 'Sender could not read this file. It may have been moved or deleted.' });
@@ -556,7 +679,7 @@ function updateSenderLink() {
   const live = [...S.receivers.values()].filter((r) => r.verified && !r.closed);
   if (!live.length) { LINK = null; renderStatus(); return; }
   const kinds = live.map((r) => r.kind).filter(Boolean);
-  LINK = { status: 'ok', kind: kinds.includes('relay') ? 'relay' : kinds[0] || 'unknown' };
+  LINK = { status: 'ok', kind: kinds.includes('web') ? 'web' : kinds.includes('relay') ? 'relay' : kinds[0] || 'unknown' };
   // warn if a receiver can't hold the biggest file
   const tooBig = live.find((r) => r.caps && r.caps.save === 'mem' && S.files.some((f) => f.size > r.caps.memLimit));
   if (tooBig) setCheck('files', 'warn', 'Receiver can handle these file sizes', `${tooBig.caps.device || 'The receiver'} keeps files in memory and may fail on files over ${fmtBytes(tooBig.caps.memLimit)}. A computer is safer for very large files.`, false);
@@ -605,7 +728,8 @@ function renderReceiverProgress(st) {
 // =====================================================================
 const R = {
   senderId: '', key: null, keyRaw: null, conn: null, files: [], state: [], // state[i] = {status, written, bytes, blob, ...}
-  queue: [], running: false, active: null, attempts: 0, everConnected: false, wantConn: true,
+  queue: [], running: false, active: null, attempts: 0, everConnected: false, pipe: null,
+  rid: randId(12), why: null, preferWs: false, connecting: false,
 };
 
 async function initReceiver() {
@@ -621,19 +745,17 @@ async function initReceiver() {
     renderStatus(); return;
   }
   LINK = { status: 'pending', reason: 'Reaching the sender…' };
-  PEER = makePeer(undefined, () => connectToSender());
-  if (!PEER) return;
-  PEER.on('error', (err) => {
-    console.warn('peer error', err.type, err);
-    if (err.type === 'peer-unavailable') {
-      if (R.everConnected) { scheduleReconnect(); return; }
-      LINK = { status: 'fail', reason: 'The sender\'s page is closed or offline. Ask them to open it again and keep it open.' };
-      $('recvTitle').textContent = 'Sender is offline';
-      renderStatus();
-    } else if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
-      if (!PEER.open) setCheck('signal', 'fail', 'Connection helper reachable', 'Can\'t reach the connection helper. A firewall or web filter may block it.');
-    }
-  });
+  renderStatus();
+  if (typeof RTCPeerConnection === 'function') {
+    PEER = makePeer(undefined);
+    if (PEER) PEER.on('error', (err) => {
+      console.warn('peer error', err.type, err);
+      if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
+        if (!PEER.open) setCheck('signal', 'fail', 'Connection helper reachable', 'Can\'t reach the connection helper. A web filter may block it.', false);
+      }
+    });
+  }
+  connectToSender();
 
   $('dlAll').addEventListener('click', () => downloadAll());
   window.addEventListener('beforeunload', (e) => {
@@ -641,57 +763,125 @@ async function initReceiver() {
   });
 }
 
-function connectToSender() {
-  if (!PEER || PEER.destroyed) return;
-  if (R.conn) { try { R.conn.close(); } catch (_) {} }
-  const conn = PEER.connect(R.senderId, { reliable: true, serialization: 'raw' });
-  R.conn = conn;
-  let chain = Promise.resolve();
-  const timer = setTimeout(() => {
-    if (conn.open || R.conn !== conn) return;
-    if (R.everConnected) { scheduleReconnect(); return; }
-    LINK = { status: 'fail', reason: 'Both networks block peer-to-peer connections and no relay got through. Try a different network (e.g. phone hotspot), or add a TURN relay on port 443 in Advanced on both devices.' };
-    $('recvTitle').textContent = 'Could not connect';
-    renderStatus();
-  }, 30000);
+const WHY = {
+  offline: 'The sender\'s page is closed or offline. Ask them to open it again and keep it open.',
+  'relay-blocked': 'Direct peer-to-peer was blocked, and the secure web relay couldn\'t be reached from this network either.',
+  'no-route': 'One of the two networks blocks direct peer-to-peer, and no relay is set up on this site. Try a phone hotspot, or set up the secure web relay (see README).',
+  rejected: 'The sender rejected this link (the key does not match). Ask them to copy the link again.',
+};
 
-  conn.on('open', async () => {
-    clearTimeout(timer);
-    R.everConnected = true; R.attempts = 0;
-    const dc = conn.dataChannel;
+// Route ladder: 1) direct peer-to-peer, 2) secure web relay over HTTPS. The first that works wins.
+async function connectToSender() {
+  if (R.connecting) return;
+  R.connecting = true;
+  R.why = null;
+  let pipe = null;
+  if (!(R.preferWs && CFG.relayUrl)) {
+    LINK = { status: 'pending', reason: 'Trying a direct peer-to-peer connection…' };
+    renderStatus();
+    pipe = await tryP2P(CFG.relayUrl ? 12000 : 30000);
+  }
+  if (!pipe && CFG.relayUrl && R.why !== 'rejected') {
+    LINK = { status: 'pending', reason: 'Direct connection blocked. Switching to the secure web relay (HTTPS)…' };
+    renderStatus();
+    pipe = await tryRelay(20000);
+  }
+  R.connecting = false;
+  if (!pipe) {
+    if (R.everConnected && R.why !== 'rejected') { scheduleReconnect(); return; }
+    const why = R.why || (CFG.relayUrl ? 'relay-blocked' : 'no-route');
+    LINK = { status: 'fail', reason: WHY[why] || WHY['no-route'] };
+    $('recvTitle').textContent = why === 'offline' ? 'Sender is offline' : 'Could not connect';
+    renderStatus();
+    return;
+  }
+  adoptPipe(pipe);
+}
+
+function tryP2P(ms) {
+  return new Promise((resolve) => {
+    let done = false, pipe = null;
+    const onErr = (err) => {
+      if (err.type === 'peer-unavailable') { R.why = 'offline'; end(null); }
+      else if (['network', 'server-error', 'socket-error', 'browser-incompatible'].includes(err.type)) end(null);
+    };
+    const end = (p) => {
+      if (done) return;
+      done = true; clearTimeout(t);
+      if (PEER) PEER.off('error', onErr);
+      if (!p && pipe) pipe.close();
+      resolve(p);
+    };
+    const t = setTimeout(() => end(null), ms);
+    if (!PEER || PEER.destroyed || (SIGNAL && SIGNAL.status === 'fail')) { end(null); return; }
+    PEER.on('error', onErr);
+    const go = () => {
+      if (done) return;
+      if (R.why === 'offline') R.why = null;
+      pipe = pipeFromPeer(PEER.connect(R.senderId, { reliable: true, serialization: 'raw' }));
+      pipe.on('open', () => end(pipe));
+      pipe.on('close', () => end(null));
+    };
+    if (PEER.open) go();
+    else { PEER.once('open', go); if (PEER.disconnected) try { PEER.reconnect(); } catch (_) {} }
+  });
+}
+
+function tryRelay(ms) {
+  return new Promise((resolve) => {
+    let done = false, sawNoSender = false;
+    const pipe = pipeFromWs(relayWsUrl({ room: R.senderId, role: 'r', id: R.rid }));
+    const end = (ok) => { if (done) return; done = true; clearTimeout(t); if (!ok) pipe.close(); resolve(ok ? pipe : null); };
+    const t = setTimeout(() => { R.why = sawNoSender || R.why === 'offline' ? 'offline' : 'relay-blocked'; end(false); }, ms);
+    pipe.on('open', () => end(true));
+    pipe.on('nosender', () => { sawNoSender = true; LINK = { status: 'pending', reason: 'Relay reached. Waiting for the sender\'s page…' }; renderStatus(); });
+    pipe.on('close', () => { if (!done) { R.why = R.why === 'offline' ? 'offline' : 'relay-blocked'; end(false); } });
+  });
+}
+
+function adoptPipe(pipe) {
+  if (R.pipe && R.pipe !== pipe) R.pipe.close();
+  R.pipe = pipe;
+  R.everConnected = true;
+  R.preferWs = pipe.kind === 'ws';
+  let chain = Promise.resolve();
+  pipe.on('data', (d) => { chain = chain.then(() => receiverHandle(pipe, d)).catch((e) => console.error(e)); });
+  pipe.on('close', () => onPipeClose(pipe));
+  LINK = { status: 'ok', kind: pipe.kind === 'ws' ? 'web' : 'unknown' };
+  renderStatus();
+  (async () => {
     await swPromise;
-    const save = saveMethod();
-    dc.send(await encCtrl(R.key, { t: 'hello', caps: { device: deviceLabel(), save, memLimit: memLimit() } }));
-    const sas = await securityCode(conn.peerConnection, R.keyRaw);
-    $('sas').textContent = sas; $('sasBox').hidden = false;
-    setTimeout(async () => {
-      const kind = await connType(conn.peerConnection);
-      if (R.conn !== conn || !conn.open || (LINK && LINK.status === 'fail')) return;
+    pipe.send(await encCtrl(R.key, { t: 'hello', rid: R.rid, caps: { device: deviceLabel(), save: saveMethod(), memLimit: memLimit() } }));
+    $('sas').textContent = await securityCode(pipe.pc, R.keyRaw);
+    $('sasBox').hidden = false;
+    const show = (kind) => {
+      if (R.pipe !== pipe || (LINK && LINK.status === 'fail')) return;
       LINK = { status: 'ok', kind };
       const [txt, cls] = CONN_TEXT[kind];
       $('connBadge').textContent = txt; $('connBadge').className = 'pill ' + cls; $('connBadge').hidden = false;
       renderStatus();
-    }, 800);
-    LINK = { status: 'ok', kind: 'unknown' };
-    renderStatus();
-  });
-  conn.on('data', (d) => { chain = chain.then(() => receiverHandle(conn, d)).catch((e) => console.error(e)); });
-  conn.on('close', () => {
-    if (R.conn !== conn) return;
-    const allDone = R.files.length && R.state.every((s) => s.status === 'done');
-    if (allDone) { $('connBadge').textContent = 'Finished'; return; }
-    if (!R.files.length) { // sender hung up before sending the file list: the key was rejected
-      LINK = { status: 'fail', reason: 'The sender rejected this link (the key does not match). Ask them to copy the link again.' };
-      $('recvTitle').textContent = 'Link not accepted';
-      $('sasBox').hidden = true; $('connBadge').hidden = true;
-      renderStatus(); return;
-    }
-    LINK = { status: 'pending', reason: 'Connection dropped. Reconnecting to resume…' };
-    $('connBadge').textContent = 'Reconnecting…'; $('connBadge').className = 'pill warn';
-    renderStatus();
-    scheduleReconnect();
-  });
-  conn.on('error', (e) => console.warn('conn error', e));
+    };
+    if (pipe.kind === 'ws') show('web');
+    else setTimeout(async () => show(await connType(pipe.pc)), 800);
+  })();
+}
+
+function onPipeClose(pipe) {
+  if (R.pipe !== pipe) return;
+  R.pipe = null;
+  const allDone = R.files.length && R.state.every((s) => s.status === 'done');
+  if (allDone) { $('connBadge').textContent = 'Finished'; return; }
+  if (!R.files.length) { // sender hung up before sending the file list: the key was rejected
+    R.why = 'rejected';
+    LINK = { status: 'fail', reason: WHY.rejected };
+    $('recvTitle').textContent = 'Link not accepted';
+    $('sasBox').hidden = true; $('connBadge').hidden = true;
+    renderStatus(); return;
+  }
+  LINK = { status: 'pending', reason: 'Connection dropped. Reconnecting to resume…' };
+  $('connBadge').textContent = 'Reconnecting…'; $('connBadge').className = 'pill warn';
+  renderStatus();
+  scheduleReconnect();
 }
 
 function scheduleReconnect() {
@@ -701,26 +891,22 @@ function scheduleReconnect() {
     LINK = { status: 'fail', reason: 'Lost the sender. Their page may be closed. Ask them to reopen it, then reload this page to resume.' };
     renderStatus(); return;
   }
-  R.reconnTimer = setTimeout(() => {
-    R.reconnTimer = null;
-    if (PEER.disconnected) { try { PEER.reconnect(); } catch (_) {} }
-    connectToSender();
-  }, 3000);
+  R.reconnTimer = setTimeout(() => { R.reconnTimer = null; connectToSender(); }, 3000);
 }
 
 async function sendCtrl(obj) {
-  const c = R.conn;
-  if (!c || !c.open || !c.dataChannel || c.dataChannel.readyState !== 'open') return;
-  c.dataChannel.send(await encCtrl(R.key, obj));
+  const p = R.pipe;
+  if (!p || !p.open) return;
+  p.send(await encCtrl(R.key, obj));
 }
 
-async function receiverHandle(conn, raw) {
-  if (conn !== R.conn) return;
+async function receiverHandle(pipe, raw) {
+  if (pipe !== R.pipe) return;
   let fr;
   try { fr = await decFrame(R.key, await toArrayBuffer(raw)); }
   catch (e) {
     LINK = { status: 'fail', reason: 'Received data could not be decrypted. The link is wrong or the data was tampered with.' };
-    renderStatus(); conn.close(); return;
+    renderStatus(); pipe.close(); return;
   }
   if (fr.type === 'ctrl') return onRecvCtrl(fr.msg);
   const a = R.active;

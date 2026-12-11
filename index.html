@@ -88,7 +88,7 @@
 
     <details class="card adv">
       <summary>Advanced: connection servers (for strict or corporate networks)</summary>
-      <p class="muted">The connection helper only introduces the two devices to each other. A <b>TURN relay</b> is used only if both networks block direct connections; it passes along data it cannot decrypt. On corporate networks, a TURN server on port 443 (<code>turns:…:443?transport=tcp</code>) works best. Cloudflare and Metered both have free tiers.</p>
+      <p class="muted">The app tries routes automatically: <b>direct peer-to-peer</b> first, then the <b>secure web relay</b> (HTTPS on port 443, which works wherever websites do). Relays only pass along encrypted data they cannot read. You can also add your own TURN servers to <code>iceServers</code>. Settings here apply to this browser only.</p>
       <textarea id="cfg" spellcheck="false" rows="10"></textarea>
       <div class="actions">
         <button id="cfgSave" class="btn" type="button">Save &amp; reload</button>
@@ -102,6 +102,7 @@
 
   <script src="vendor/peerjs.min.js"></script>
   <script src="vendor/qrcode.js"></script>
+  <script src="config.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

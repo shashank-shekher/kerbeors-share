@@ -16,8 +16,8 @@ The **"Can I share from here?" panel** at the top shows **YES / PARTLY / NO** an
 | Browser supports peer-to-peer (WebRTC) | Whether the browser can do this at all. Some company laptops have it turned off |
 | Secure page (HTTPS) and encryption | The page must be served over https:// |
 | Connection helper reachable | Whether a web filter blocks `0.peerjs.com` |
-| Direct peer-to-peer over the internet | Whether this network allows direct connections (STUN test) |
-| Relay fallback (TURN) | Whether the backup relay can be reached if direct connections are blocked |
+| Direct peer-to-peer from this network | Open, restricted (symmetric NAT, common at institutes), or blocked |
+| Secure web relay (HTTPS, port 443) | Whether the automatic fallback route is reachable |
 | Receiving large files on this device | Saved straight to disk, streamed to Downloads, or held in memory (iPhone, about 1.5 GB) |
 | These files fit on this device | Shown on the receiver, per file |
 
@@ -64,27 +64,54 @@ python3 -m http.server 8765
 Then open http://localhost:8765. Two tabs on the same machine work for testing.
 To test with a phone, the page must be on HTTPS, so deploy it first.
 
+## How files get through: automatic routes
+
+The receiver tries each route in order and uses the first one that works:
+
+1. **Direct peer-to-peer (WebRTC).** Fastest. Fails when one side is on a strict network:
+   institutes, offices and mobile carriers often use "symmetric NAT" or block UDP.
+2. **Secure web relay.** An encrypted WebSocket over HTTPS on port 443, so it works
+   anywhere ordinary websites load. The relay only forwards data that is already AES-256 encrypted
+   with a key it never sees, and it stores nothing.
+
+The status panel says which route each device can use, and after connecting, which one was used.
+
+### Set up the secure web relay (free, about 5 minutes, one time)
+
+The relay is a small Cloudflare Worker (`relay/`) that runs on Cloudflare's free plan.
+You need a free Cloudflare account.
+
+```bash
+cd relay
+```
+
+```bash
+npx wrangler login
+```
+
+```bash
+npx wrangler deploy
+```
+
+`deploy` prints a URL like `https://kerbeors-relay.<your-subdomain>.workers.dev`.
+Put it in `config.js` with `wss://` in front instead of `https://`, then push:
+
+```js
+window.KFS_CONFIG = { relayUrl: 'wss://kerbeors-relay.<your-subdomain>.workers.dev' };
+```
+
+Only pages from the origins listed in `relay/wrangler.toml` (`ALLOWED_ORIGINS`) may use the relay.
+The free plan comfortably covers tens of GB of relayed transfers a day. Direct transfers don't use it at all.
+
 ## Corporate and strict networks
 
 - **No install and no admin rights needed.** It's only a web page.
-- If the panel says **"Only on the same network"** or the connection fails, the network blocks UDP.
-  Add a TURN relay that runs on port 443 under **Advanced** on both devices, for example:
-
-  ```json
-  {
-    "iceServers": [
-      { "urls": "stun:stun.cloudflare.com:3478" },
-      { "urls": "turns:turn.example.com:443?transport=tcp", "username": "USER", "credential": "PASS" }
-    ],
-    "peerServer": null
-  }
-  ```
-
-  Cloudflare Realtime TURN and Metered.ca both have free tiers.
-- If the **connection helper** is blocked, self-host [PeerJS Server](https://github.com/peers/peerjs-server).
-  Then set `"peerServer": { "host": "peer.yourco.com", "port": 443, "path": "/", "secure": true }`.
-- Some companies disable WebRTC by policy, or have data-loss rules about sending files outside the company.
-  Check with IT before sending work files.
+- With the secure web relay set up, sharing works on any network that allows normal HTTPS browsing.
+- If the **connection helper** (`0.peerjs.com`) is blocked, direct peer-to-peer can't start. The relay still works.
+  You can also self-host [PeerJS Server](https://github.com/peers/peerjs-server).
+  Then set `"peerServer": { "host": "...", "port": 443, "path": "/", "secure": true }` under **Advanced**.
+- If you have your own TURN server, add it to `iceServers` under **Advanced**.
+- Some organisations have data-loss rules about sending files outside. Check yours for work files.
 
 ## Files
 
@@ -92,4 +119,6 @@ To test with a phone, the page must be on HTTPS, so deploy it first.
 - `app.css`: styles, with automatic light and dark mode
 - `app.js`: readiness checks, encryption, transfer, flow control and resume
 - `sw.js`: streams downloads to disk in Firefox and Android Chrome
+- `config.js`: site settings (the relay URL)
+- `relay/`: the secure web relay (Cloudflare Worker + Durable Object)
 - `vendor/peerjs.min.js` (PeerJS 1.5.4) and `vendor/qrcode.js`: bundled copies, so company web filters that block CDNs don't break the app

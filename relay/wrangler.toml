@@ -1,0 +1,15 @@
+name = "kerbeors-relay"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+[vars]
+# Only pages from these origins may use the relay (comma separated).
+ALLOWED_ORIGINS = "https://shashank-shekher.github.io,http://localhost:8765"
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]
